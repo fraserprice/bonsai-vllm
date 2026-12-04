@@ -25,7 +25,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.parameter import GroupQuantScaleParameter, PackedvLLMParameter
+from vllm.model_executor.parameter import GroupQuantScaleParameter, ModelWeightParameter, PackedvLLMParameter
 
 from prism_ternary.kernels import (
     GROUP,
@@ -34,6 +34,7 @@ from prism_ternary.kernels import (
     ternary_matmul_q,
     HADAMARD_BLOCK,
     LANES,
+    PTQ1_BYTES,
     block_layout,
     signed_hadamard,
     ternary_linear,
@@ -74,9 +75,11 @@ def unpack_signs(encoded: str, width: int) -> torch.Tensor:
 
 @register_quantization_config(QUANT_METHOD)
 class PrismTernaryConfig(QuantizationConfig):
-    def __init__(self, signs: dict[int, torch.Tensor]) -> None:
+    def __init__(self, signs: dict[int, torch.Tensor], ptq1: bool = False) -> None:
         super().__init__()
         self.signs = signs
+        # 2026-12-04: "packing": "ptq1_0" = weights stored as PTQ1_0 (5 trits/byte, uint8 [out, groups*26]).
+        self.ptq1 = ptq1
 
     @classmethod
     def get_name(cls) -> str:
@@ -98,8 +101,12 @@ class PrismTernaryConfig(QuantizationConfig):
     def from_config(cls, config: dict[str, Any]) -> "PrismTernaryConfig":
         if config["group_size"] != GROUP or config["hadamard_block"] != HADAMARD_BLOCK:
             raise ValueError(f"unsupported prism_ternary layout: {config}")
+        packing = config.get("packing", "2bit")
+        if packing not in ("2bit", "ptq1_0"):
+            raise ValueError(f"unsupported prism_ternary packing: {packing}")
         return cls(
-            {int(width): unpack_signs(encoded, int(width)) for width, encoded in config["signs"].items()}
+            {int(width): unpack_signs(encoded, int(width)) for width, encoded in config["signs"].items()},
+            ptq1=packing == "ptq1_0",
         )
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str) -> QuantizeMethodBase | None:
@@ -121,18 +128,25 @@ class PrismTernaryConfig(QuantizationConfig):
         return UnquantizedEmbeddingMethod() if isinstance(layer, VocabParallelEmbedding) else None
 
 
-def _with_neighbour_columns(layer: torch.nn.Module, inner):
+def _with_neighbour_columns(layer: torch.nn.Module, inner, ptq1: bool = False):
     """Wrap a weight loader so a straddling layer also keeps the other rank's 512 boundary columns.
 
     The loader is handed the full on-disk tensor, so the neighbour's slice is just another narrow().
+    PTQ1 weights are stored 2-D [out, groups*26] on disk and loaded into a 3-D [out, groups, 26]
+    parameter, so every narrow along the input dimension cuts whole 128-groups.
     """
 
     def load(param, loaded_weight, *args, **kwargs):
+        if ptq1 and param is layer.weight and loaded_weight.dim() == 2:
+            loaded_weight = loaded_weight.view(loaded_weight.shape[0], -1, PTQ1_BYTES)
         inner(param, loaded_weight, *args, **kwargs)
         rank = layer.prism_straddle
         if rank < 0:
             return
-        if param is layer.weight:
+        if param is layer.weight and ptq1:
+            size, per = param.data.shape[1], HALF_BLOCK // GROUP
+            layer.weight_x.copy_(loaded_weight.narrow(1, size if rank == 0 else size - per, per))
+        elif param is layer.weight:
             size, per = param.data.shape[1], HALF_BLOCK // LANES
             layer.weight_x.copy_(loaded_weight.narrow(1, size if rank == 0 else size - per, per))
         elif param is layer.scales:
@@ -156,21 +170,33 @@ class PrismTernaryLinearMethod(LinearMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs: Any,
     ) -> None:
-        weight_loader = _with_neighbour_columns(layer, extra_weight_attrs["weight_loader"])
+        ptq1 = self.quant_config.ptq1
+        weight_loader = _with_neighbour_columns(layer, extra_weight_attrs["weight_loader"], ptq1)
         rows = sum(output_partition_sizes)
         if input_size_per_partition % GROUP:
             raise ValueError(f"input width {input_size_per_partition} is not a multiple of {GROUP}")
-        layer.register_parameter(
-            "weight",
-            PackedvLLMParameter(
-                data=torch.empty(rows, input_size_per_partition // LANES, dtype=torch.int32),
-                input_dim=1,
-                output_dim=0,
-                packed_dim=1,
-                packed_factor=LANES,
-                weight_loader=weight_loader,
-            ),
-        )
+        if ptq1:
+            layer.register_parameter(
+                "weight",
+                ModelWeightParameter(
+                    data=torch.empty(rows, input_size_per_partition // GROUP, PTQ1_BYTES, dtype=torch.uint8),
+                    input_dim=1,
+                    output_dim=0,
+                    weight_loader=weight_loader,
+                ),
+            )
+        else:
+            layer.register_parameter(
+                "weight",
+                PackedvLLMParameter(
+                    data=torch.empty(rows, input_size_per_partition // LANES, dtype=torch.int32),
+                    input_dim=1,
+                    output_dim=0,
+                    packed_dim=1,
+                    packed_factor=LANES,
+                    weight_loader=weight_loader,
+                ),
+            )
         layer.register_parameter(
             "scales",
             GroupQuantScaleParameter(
@@ -200,7 +226,10 @@ class PrismTernaryLinearMethod(LinearMethodBase):
             half_signs = torch.ones(HADAMARD_BLOCK, dtype=torch.float32)
             half_signs[:HALF_BLOCK].copy_(half)
             layer.register_buffer("half_signs", half_signs)
-            layer.register_buffer("weight_x", torch.empty(rows, HALF_BLOCK // LANES, dtype=torch.int32))
+            if self.quant_config.ptq1:
+                layer.register_buffer("weight_x", torch.empty(rows, HALF_BLOCK // GROUP, PTQ1_BYTES, dtype=torch.uint8))
+            else:
+                layer.register_buffer("weight_x", torch.empty(rows, HALF_BLOCK // LANES, dtype=torch.int32))
             layer.register_buffer("scales_x", torch.empty(rows, HALF_BLOCK // GROUP, dtype=torch.float16))
         else:
             raise ValueError(f"shard [{start}, {start + width}) of width {input_size} breaks hadamard blocks")

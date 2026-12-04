@@ -44,6 +44,22 @@ vllm serve fraserprice/Ternary-Bonsai-2-27B-vllm --language-model-only \
 - `kernels.py` wraps them as one `torch.compile`-friendly custom op; larger batches (prefill) dequantize with a Triton kernel and use a dense matmul.
 - `convert.py` (`prism-ternary-convert --pack <mlx pack> --base <Qwen3.8-27B> --out <dir>`) builds the vLLM checkpoint from Prism ML's MLX pack, and checks every tensor's layout against the base model as it goes. Only the MTP head, which the pack doesn't carry, comes from the base model.
 
+## PTQ1_0 packing (local addition)
+
+The same ternary weights can also be stored as PTQ1_0, llama.cpp's 5-trits-per-byte packing
+(1.75 bits per weight with the group scale, against 2.125 for the 2-bit codes). The values are
+identical, so outputs are bit-identical; only fewer bytes are read per token.
+
+- `python -m prism_ternary.convert_ptq1 <src dir> <dst dir>` repacks a checkpoint losslessly (it decodes
+  every tensor back and compares) and adds `"packing": "ptq1_0"` to `quantization_config`.
+- `quant.py` then loads the weights as uint8 `[out, groups, 26]`; `ptq1.h` documents the layout.
+- Decode kernels take base-3 digits straight from the bytes (dp4a for <= 4 rows, bf16 MMA operands
+  built with one `prmt` for <= 64 rows). Prefill uses the fused int8 GEMM up to 256 rows (128-row
+  tiles, 256-row tiles above 128) and the int8 expand + cuBLAS path beyond that.
+
+Measured on 2x RTX 5070 (TP=2, WSL2), Bonsai 2.5 27B, against the 2-bit packing: KV cache pool
++21% (450K -> 543K tokens), decode +10% at 1 request, +2-3% at 8-16, prefill unchanged.
+
 ## Credits
 
 - [Prism ML](https://prismml.com) for Bonsai 2 27B. Created using Bonsai by Prism ML.
