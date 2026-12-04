@@ -3,6 +3,8 @@
 #include <cuda_fp16.h>
 #include <torch/extension.h>
 
+#include "ptq1.h"
+
 namespace {
 
 constexpr int kWarpsPerBlock = 2;
@@ -27,7 +29,7 @@ __device__ __forceinline__ void mma_bf16(float* c, uint32_t a0, uint32_t a1, uin
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-template <int kMBlocks, bool kAtomic>
+template <int kMBlocks, bool kAtomic, bool kPtq1>
 __global__ void __launch_bounds__(kThreads) ternary_mma_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint32_t* __restrict__ w,
@@ -50,6 +52,8 @@ __global__ void __launch_bounds__(kThreads) ternary_mma_kernel(
     const int g_begin = blockIdx.y * groups_per_split;
     const int g_end = min(groups, g_begin + groups_per_split);
     const uint32_t* wblock = w + static_cast<size_t>(n0 / kRowBlock) * groups * kWordsPerGroupBlock + gid * 8;
+    // PTQ1: region of this warp's 32-row block; w is then a byte pointer (see ptq1.h).
+    const uint8_t* rblock = reinterpret_cast<const uint8_t*>(w) + static_cast<size_t>(n0 / kRowBlock) * groups * kPtq1Region;
     const __half* sblock = s + static_cast<size_t>(n0 / kRowBlock) * groups * kRowBlock + 2 * tig;
     float acc[kTilesPerWarp][kMBlocks][4];
 #pragma unroll
@@ -69,23 +73,47 @@ __global__ void __launch_bounds__(kThreads) ternary_mma_kernel(
         xlo[b] = x + static_cast<size_t>(min(m, rows - 1)) * K + 2 * tig;
     }
     uint4 pk[kTilesPerWarp][2];
-    auto load_group = [&](int g, uint4 (*dst)[2]) {
-        const uint32_t* src = wblock + static_cast<size_t>(g) * kWordsPerGroupBlock;
+    uint32_t pr[kTilesPerWarp][2];  // PTQ1: the 8 bytes this lane needs: qs[2tig..+1], qs[8+2tig..+1] | qs[16+2tig..+1], qh[0..1]
+    auto load_group = [&](int g) {
+        if constexpr (kPtq1) {
+            const uint8_t* region = rblock + static_cast<size_t>(g) * kPtq1Region;
 #pragma unroll
-        for (int t = 0; t < kTilesPerWarp; ++t) {
+            for (int t = 0; t < kTilesPerWarp; ++t) {
+                const int r = t * kTileN + gid;
+                const uint8_t* qs = region + r * 24 + 2 * tig;
+                pr[t][0] = uint32_t(*reinterpret_cast<const uint16_t*>(qs)) | (uint32_t(*reinterpret_cast<const uint16_t*>(qs + 8)) << 16);
+                pr[t][1] = uint32_t(*reinterpret_cast<const uint16_t*>(qs + 16)) |
+                           (uint32_t(*reinterpret_cast<const uint16_t*>(region + kPtq1QhOffset + r * 2)) << 16);
+            }
+        } else {
+            const uint32_t* src = wblock + static_cast<size_t>(g) * kWordsPerGroupBlock;
 #pragma unroll
-            for (int h = 0; h < 2; ++h) dst[t][h] = *reinterpret_cast<const uint4*>(src + t * kTileN * 8 + h * 4);
+            for (int t = 0; t < kTilesPerWarp; ++t) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) pk[t][h] = *reinterpret_cast<const uint4*>(src + t * kTileN * 8 + h * 4);
+            }
         }
     };
-    if (g_begin < g_end) load_group(g_begin, pk);
+    if (g_begin < g_end) load_group(g_begin);
     for (int g = g_begin; g < g_end; ++g) {
         uint4 cur[kTilesPerWarp][2];
+        // v6 (PTQ1): digit words per tile; bf16 operands are built from them with one prmt each.
+        //   dd[t][n]: digit n of qs[2tig, 2tig+1, 8+2tig, 9+2tig] -> word n (n < 5), lanes 0-1 / 2-3 = b0 / b1
+        //   ee[t][n]: digit n of qs[16+2tig, 17+2tig] (lanes 0-1) and of qh (lanes 2-3)
+        uint32_t dd[kTilesPerWarp][5], ee[kTilesPerWarp][5], eq[kTilesPerWarp];
 #pragma unroll
         for (int t = 0; t < kTilesPerWarp; ++t) {
-            cur[t][0] = pk[t][0];
-            cur[t][1] = pk[t][1];
+            if constexpr (kPtq1) {
+                Ptq1Digits da(pr[t][0]), db(pr[t][1]);
+#pragma unroll
+                for (int n = 0; n < 5; ++n) { dd[t][n] = da.next(); ee[t][n] = db.next(); }
+                eq[t] = (tig == 0 ? ee[t][0] : tig == 1 ? ee[t][1] : tig == 2 ? ee[t][2] : ee[t][3]) >> 16;
+            } else {
+                cur[t][0] = pk[t][0];
+                cur[t][1] = pk[t][1];
+            }
         }
-        if (g + 1 < g_end) load_group(g + 1, pk);
+        if (g + 1 < g_end) load_group(g + 1);
         float ctmp[kTilesPerWarp][kMBlocks][4];
 #pragma unroll
         for (int t = 0; t < kTilesPerWarp; ++t)
@@ -109,9 +137,18 @@ __global__ void __launch_bounds__(kThreads) ternary_mma_kernel(
                 }
 #pragma unroll
                 for (int t = 0; t < kTilesPerWarp; ++t) {
-                    const uint32_t word = j == 0 ? cur[t][h].x : (j == 1 ? cur[t][h].y : (j == 2 ? cur[t][h].z : cur[t][h].w));
-                    const uint32_t b0 = lut[(word >> (4 * tig)) & 0xFu];
-                    const uint32_t b1 = lut[(word >> (4 * tig + 16)) & 0xFu];
+                    uint32_t b0, b1;
+                    if constexpr (kPtq1) {
+                        const int wj = h * 4 + j;  // compile-time after unrolling
+                        if (wj < 5) { b0 = ptq1_bf16x2(dd[t][wj]); b1 = ptq1_bf16x2(dd[t][wj] >> 16); }
+                        else if (wj == 5) { b0 = ptq1_bf16x2(ee[t][0]); b1 = ptq1_bf16x2(ee[t][1]); }
+                        else if (wj == 6) { b0 = ptq1_bf16x2(ee[t][2]); b1 = ptq1_bf16x2(ee[t][3]); }
+                        else { b0 = ptq1_bf16x2(ee[t][4]); b1 = ptq1_bf16x2(eq[t]); }
+                    } else {
+                        const uint32_t word = j == 0 ? cur[t][h].x : (j == 1 ? cur[t][h].y : (j == 2 ? cur[t][h].z : cur[t][h].w));
+                        b0 = lut[(word >> (4 * tig)) & 0xFu];
+                        b1 = lut[(word >> (4 * tig + 16)) & 0xFu];
+                    }
 #pragma unroll
                     for (int b = 0; b < kMBlocks; ++b) mma_bf16(ctmp[t][b], a[b][0], a[b][1], a[b][2], a[b][3], b0, b1);
                 }
@@ -167,11 +204,11 @@ __global__ void reduce_split_kernel(
     y[i] = __float2bfloat16(sum);
 }
 
-template <int kMBlocks>
+template <int kMBlocks, bool kPtq1>
 void launch_mma(const __nv_bfloat16* x, const uint32_t* w, const __half* s, void* y, int rows, int N, int K, int split, int groups_per_split, cudaStream_t stream) {
     const dim3 grid(N / kRowsPerBlock, split);
-    if (split == 1) ternary_mma_kernel<kMBlocks, false><<<grid, kThreads, 0, stream>>>(x, w, s, y, rows, N, K, groups_per_split);
-    else ternary_mma_kernel<kMBlocks, true><<<grid, kThreads, 0, stream>>>(x, w, s, y, rows, N, K, groups_per_split);
+    if (split == 1) ternary_mma_kernel<kMBlocks, false, kPtq1><<<grid, kThreads, 0, stream>>>(x, w, s, y, rows, N, K, groups_per_split);
+    else ternary_mma_kernel<kMBlocks, true, kPtq1><<<grid, kThreads, 0, stream>>>(x, w, s, y, rows, N, K, groups_per_split);
 }
 
 constexpr int kHadamardBlock = 1024;
@@ -225,6 +262,140 @@ __global__ void __launch_bounds__(kHadamardThreads) signed_hadamard_kernel(
     }
 }
 
+
+// ---- batched int8 dp4a GEMV (opt-in PRISM_DP4A_DECODE=1; idea from bonsai-turbo, Apache-2.0) ----
+constexpr int kDp4aGroup = 128;
+constexpr int kDp4aMaxB = 8;
+constexpr int kDp4aWarps = 8;
+
+__device__ __forceinline__ int dp4a_u8s8(uint32_t codes, uint32_t acts, int acc) {
+    asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(acc) : "r"(codes), "r"(acts), "r"(acc));
+    return acc;
+}
+
+// One warp per (row b, 128-group g). Output bytes of a group are in dp4a order:
+// for word j (codes 16j..16j+15) and step i: bytes a[16j+i], a[16j+4+i], a[16j+8+i], a[16j+12+i].
+__global__ void quant_acts_kernel(const __nv_bfloat16* __restrict__ x, int K, int groups,
+                                  int8_t* __restrict__ xq, float* __restrict__ xs,
+                                  int* __restrict__ gsum, int natural) {
+    const int b = blockIdx.y;
+    const int g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (g >= groups) return;
+    const int lane = threadIdx.x & 31;
+    const __nv_bfloat16* xr = x + (size_t)b * K + g * kDp4aGroup;
+    float v[4];
+    float amax = 0.f;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        v[t] = __bfloat162float(xr[lane * 4 + t]);
+        amax = fmaxf(amax, fabsf(v[t]));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    const float s = fmaxf(amax, 1e-8f) / 127.f;
+    const float inv = 1.f / s;
+    int lsum = 0;
+    int8_t* out = xq + (size_t)b * K + g * kDp4aGroup;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int k = lane * 4 + t;               // position inside the group
+        int q = __float2int_rn(v[t] * inv);
+        q = max(-127, min(127, q));
+        lsum += q;
+        const int j = k >> 4, l = k & 15;         // word j, code l in the word
+        const int i = l & 3, byte = l >> 2;       // dp4a step i, byte lane
+        out[natural ? k : j * 16 + i * 4 + byte] = (int8_t)q;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) lsum += __shfl_xor_sync(0xffffffffu, lsum, off);
+    if (lane == 0) {
+        xs[b * groups + g] = s;
+        gsum[b * groups + g] = lsum;
+    }
+}
+
+template <int B, bool kPtq1>
+__global__ void __launch_bounds__(kDp4aWarps * 32) gemv_dp4a_kernel(
+    const uint32_t* __restrict__ w, const __half* __restrict__ ws,
+    const int8_t* __restrict__ xq, const float* __restrict__ xs, const int* __restrict__ gsum,
+    __nv_bfloat16* __restrict__ y, int N, int K, int groups) {
+    const int rb = blockIdx.x;                    // row block of 32 rows
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;            // row inside the block
+    float acc[B];
+#pragma unroll
+    for (int b = 0; b < B; ++b) acc[b] = 0.f;
+    for (int g = warp; g < groups; g += kDp4aWarps) {
+        const size_t slot = ((size_t)rb * groups + g) * 32 + lane;
+        uint32_t words[8];
+        if constexpr (kPtq1) {
+            // Digits straight into dp4a operands; activations are in natural order (quant_acts natural=1).
+            const uint8_t* region = reinterpret_cast<const uint8_t*>(w) + ((size_t)rb * groups + g) * kPtq1Region;
+            const uint2* qp = reinterpret_cast<const uint2*>(region + lane * 24);
+            const uint2 qa = qp[0], qb = qp[1], qc = qp[2];
+            Ptq1Digits d0(qa.x), d1(qa.y), d2(qb.x), d3(qb.y), d4(qc.x), d5(qc.y);
+            Ptq1Digits dh(*reinterpret_cast<const uint16_t*>(region + kPtq1QhOffset + lane * 2));
+            uint32_t c[34];
+#pragma unroll
+            for (int n = 0; n < 5; ++n) {
+                c[4 * n + 0] = d0.next(); c[4 * n + 1] = d1.next(); c[4 * n + 2] = d2.next(); c[4 * n + 3] = d3.next();
+                c[20 + 2 * n] = d4.next(); c[21 + 2 * n] = d5.next();
+                if (n < 4) c[30 + n] = dh.next() & 0xFFFFu;
+            }
+            const float wscale = __half2float(ws[slot]);
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                const uint4* ap = reinterpret_cast<const uint4*>(xq + (size_t)b * K + g * kDp4aGroup);
+                uint32_t A[32];
+#pragma unroll
+                for (int v = 0; v < 8; ++v) { const uint4 t4 = ap[v]; A[4 * v] = t4.x; A[4 * v + 1] = t4.y; A[4 * v + 2] = t4.z; A[4 * v + 3] = t4.w; }
+                int dot = 0;
+#pragma unroll
+                for (int i = 0; i < 30; ++i) dot = dp4a_u8s8(c[i], A[i], dot);
+                dot = dp4a_u8s8(c[30], A[30], dot);
+                dot = dp4a_u8s8(c[31], A[30] >> 16, dot);
+                dot = dp4a_u8s8(c[32], A[31], dot);
+                dot = dp4a_u8s8(c[33], A[31] >> 16, dot);
+                acc[b] += wscale * xs[b * groups + g] * (float)(dot - gsum[b * groups + g]);
+            }
+            continue;
+        } else {
+            const uint4* wp = reinterpret_cast<const uint4*>(w + slot * 8);
+            const uint4 w0 = wp[0], w1 = wp[1];
+            words[0] = w0.x; words[1] = w0.y; words[2] = w0.z; words[3] = w0.w;
+            words[4] = w1.x; words[5] = w1.y; words[6] = w1.z; words[7] = w1.w;
+        }
+        const float wscale = __half2float(ws[slot]);
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const uint32_t* ap = reinterpret_cast<const uint32_t*>(xq + (size_t)b * K + g * kDp4aGroup);
+            int dot = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint4 a = reinterpret_cast<const uint4*>(ap)[j];   // broadcast across lanes
+                dot = dp4a_u8s8(words[j] & 0x03030303u, a.x, dot);
+                dot = dp4a_u8s8((words[j] >> 2) & 0x03030303u, a.y, dot);
+                dot = dp4a_u8s8((words[j] >> 4) & 0x03030303u, a.z, dot);
+                dot = dp4a_u8s8((words[j] >> 6) & 0x03030303u, a.w, dot);
+            }
+            acc[b] += wscale * xs[b * groups + g] * (float)(dot - gsum[b * groups + g]);
+        }
+    }
+    __shared__ float red[kDp4aWarps][32][B];
+#pragma unroll
+    for (int b = 0; b < B; ++b) red[warp][lane][b] = acc[b];
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            float s = 0.f;
+#pragma unroll
+            for (int ww = 0; ww < kDp4aWarps; ++ww) s += red[ww][lane][b];
+            y[(size_t)b * N + rb * 32 + lane] = __float2bfloat16(s);
+        }
+    }
+}
+
 }  // namespace
 
 torch::Tensor signed_hadamard(torch::Tensor x, torch::Tensor signs) {
@@ -245,7 +416,8 @@ torch::Tensor signed_hadamard(torch::Tensor x, torch::Tensor signs) {
 
 torch::Tensor ternary_gemv(torch::Tensor x, torch::Tensor w, torch::Tensor s) {
     TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.is_contiguous(), "x must be contiguous bf16 on cuda");
-    TORCH_CHECK(w.dtype() == torch::kInt32 && w.is_contiguous(), "weight must be contiguous int32 in blocked layout");
+    const bool ptq1 = w.dtype() == torch::kUInt8;
+    TORCH_CHECK((ptq1 || w.dtype() == torch::kInt32) && w.is_contiguous(), "weight must be contiguous int32 (2-bit) or uint8 (PTQ1) in blocked layout");
     TORCH_CHECK(s.dtype() == torch::kFloat16 && s.is_contiguous(), "scales must be contiguous fp16 in blocked layout");
     const int rows = x.size(0);
     const int K = x.size(1);
@@ -260,14 +432,20 @@ torch::Tensor ternary_gemv(torch::Tensor x, torch::Tensor w, torch::Tensor s) {
     split = (groups + groups_per_split - 1) / groups_per_split;
     auto stream = at::cuda::getCurrentCUDAStream();
     const auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
-    const auto* wp = reinterpret_cast<const uint32_t*>(w.data_ptr<int32_t>());
+    const auto* wp = reinterpret_cast<const uint32_t*>(w.data_ptr());
     const auto* sp = reinterpret_cast<const __half*>(s.data_ptr());
     auto y = torch::empty({rows, N}, x.options());
     auto partial = split == 1 ? torch::Tensor() : torch::empty({split, rows, N}, x.options().dtype(torch::kFloat32));
     void* output = split == 1 ? y.data_ptr() : partial.data_ptr();
-    if (rows <= 16) launch_mma<1>(xp, wp, sp, output, rows, N, K, split, groups_per_split, stream);
-    else if (rows <= 32) launch_mma<2>(xp, wp, sp, output, rows, N, K, split, groups_per_split, stream);
-    else launch_mma<4>(xp, wp, sp, output, rows, N, K, split, groups_per_split, stream);
+    if (ptq1) {
+        if (rows <= 16) launch_mma<1, true>(xp, wp, sp, output, rows, N, K, split, groups_per_split, stream);
+        else if (rows <= 32) launch_mma<2, true>(xp, wp, sp, output, rows, N, K, split, groups_per_split, stream);
+        else launch_mma<4, true>(xp, wp, sp, output, rows, N, K, split, groups_per_split, stream);
+    } else {
+        if (rows <= 16) launch_mma<1, false>(xp, wp, sp, output, rows, N, K, split, groups_per_split, stream);
+        else if (rows <= 32) launch_mma<2, false>(xp, wp, sp, output, rows, N, K, split, groups_per_split, stream);
+        else launch_mma<4, false>(xp, wp, sp, output, rows, N, K, split, groups_per_split, stream);
+    }
     if (split > 1) {
         const int elements = rows * N;
         reduce_split_kernel<<<(elements + 255) / 256, 256, 0, stream>>>(
@@ -279,7 +457,50 @@ torch::Tensor ternary_gemv(torch::Tensor x, torch::Tensor w, torch::Tensor s) {
     return y;
 }
 
+std::vector<torch::Tensor> quant_acts(torch::Tensor x, bool natural) {
+    TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.is_contiguous());
+    const int B = x.size(0), K = x.size(1), groups = K / kDp4aGroup;
+    TORCH_CHECK(K % kDp4aGroup == 0);
+    auto xq = torch::empty({B, K}, x.options().dtype(torch::kInt8));
+    auto xs = torch::empty({B, groups}, x.options().dtype(torch::kFloat32));
+    auto gs = torch::empty({B, groups}, x.options().dtype(torch::kInt32));
+    dim3 grid((groups + 7) / 8, B);
+    quant_acts_kernel<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), K, groups, xq.data_ptr<int8_t>(),
+        xs.data_ptr<float>(), gs.data_ptr<int>(), natural ? 1 : 0);
+    return {xq, xs, gs};
+}
+
+torch::Tensor gemv_dp4a(torch::Tensor xq, torch::Tensor xs, torch::Tensor gs, torch::Tensor w, torch::Tensor ws) {
+    const int B = xq.size(0), K = xq.size(1), N = w.size(0), groups = K / kDp4aGroup;
+    TORCH_CHECK(B >= 1 && B <= kDp4aMaxB && N % 32 == 0);
+    auto y = torch::empty({B, N}, xq.options().dtype(torch::kBFloat16));
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const bool ptq1 = w.dtype() == torch::kUInt8;
+    TORCH_CHECK((ptq1 || w.dtype() == torch::kInt32) && w.is_contiguous());
+    const auto* wp = reinterpret_cast<const uint32_t*>(w.data_ptr());
+    const auto* sp = reinterpret_cast<const __half*>(ws.data_ptr());
+    auto* yp = reinterpret_cast<__nv_bfloat16*>(y.data_ptr());
+#define LAUNCH(NB) do { if (ptq1) gemv_dp4a_kernel<NB, true><<<N / 32, kDp4aWarps * 32, 0, stream>>>(wp, sp, xq.data_ptr<int8_t>(), xs.data_ptr<float>(), gs.data_ptr<int>(), yp, N, K, groups); \
+                        else gemv_dp4a_kernel<NB, false><<<N / 32, kDp4aWarps * 32, 0, stream>>>(wp, sp, xq.data_ptr<int8_t>(), xs.data_ptr<float>(), gs.data_ptr<int>(), yp, N, K, groups); } while (0)
+    switch (B) {  // exact batch per instantiation: rows beyond B are never read or written
+        case 1: LAUNCH(1); break;
+        case 2: LAUNCH(2); break;
+        case 3: LAUNCH(3); break;
+        case 4: LAUNCH(4); break;
+        case 5: LAUNCH(5); break;
+        case 6: LAUNCH(6); break;
+        case 7: LAUNCH(7); break;
+        default: LAUNCH(8); break;
+    }
+#undef LAUNCH
+    return y;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("ternary_gemv", &ternary_gemv, "ternary 2-bit gemm for <=64 rows (bf16 activations, tensor cores, blocked weight layout)");
+    m.def("dp4a_quant_acts", &quant_acts, "per-128-group int8 activations (dp4a byte order, or natural order for PTQ1)",
+          py::arg("x"), py::arg("natural") = false);
+    m.def("dp4a_gemv", &gemv_dp4a, "batched (<=8 rows) int8 dp4a GEMV over the blocked 2-bit layout");
     m.def("signed_hadamard", &signed_hadamard, "blockwise signed Walsh-Hadamard transform (block 1024)");
 }
