@@ -44,7 +44,7 @@ vllm serve fraserprice/Ternary-Bonsai-2-27B-vllm --language-model-only \
 - `kernels.py` wraps them as one `torch.compile`-friendly custom op; larger batches (prefill) dequantize with a Triton kernel and use a dense matmul.
 - `convert.py` (`prism-ternary-convert --pack <mlx pack> --base <Qwen3.8-27B> --out <dir>`) builds the vLLM checkpoint from Prism ML's MLX pack, and checks every tensor's layout against the base model as it goes. Only the MTP head, which the pack doesn't carry, comes from the base model.
 
-## PTQ1_0 packing (local addition)
+## PTQ1_0 packing (opt-in)
 
 The same ternary weights can also be stored as PTQ1_0, llama.cpp's 5-trits-per-byte packing
 (1.75 bits per weight with the group scale, against 2.125 for the 2-bit codes). The values are
